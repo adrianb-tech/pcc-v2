@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         PCC v1 — Brain
-// @version      0.3.5
+// @version      0.3.6
 // @description  v1 Brain, slice 3: identity + gather + verdicts + tiles. Reads PCC, decides red/not-red per tile, plants the tile band once from the settled packet. Never writes to a note, the clipboard, or a form.
 // @match        https://*.pointclickcare.com/*
 // @match        https://*.pointclickcare.ca/*
@@ -40,7 +40,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '0.3.4';
+  var VERSION = '0.3.6';
   var EPOCH = 1; // packet format version; an older epoch is refused whole (later slices)
 
   // Storage keys (v1 Brain).
@@ -134,6 +134,16 @@
   }
 
   // ---- the packet (identity fields only, this slice) ----
+  // (v0.3.6: the in-memory packet. Live 2026-11-24 the packet built fine
+  // but never landed in localStorage (the stringify+setItem failure was
+  // silently swallowed), and settleAndPlant read ONLY from localStorage —
+  // so no packet meant no band, even though identity resolved. The packet
+  // is now held in memory as well; planting reads memory first, storage
+  // as fallback. _publishError records the storage failure's message
+  // (name/message only, never patient data) so it can be diagnosed.)
+  var _packet = null;
+  var _publishError = null;
+
   function readPacket() {
     try {
       var raw = localStorage.getItem(PACKET_KEY);
@@ -175,7 +185,14 @@
       verdicts: decided.verdicts, visibility: decided.visibility,
       reasons: decided.reasons
     };
-    try { localStorage.setItem(PACKET_KEY, JSON.stringify(packet)); } catch (e) {}
+    // v0.3.6: hold the packet in memory regardless of the storage
+    // outcome — the tiles must not depend on the localStorage round-trip.
+    _packet = packet;
+    _publishError = null;
+    try { localStorage.setItem(PACKET_KEY, JSON.stringify(packet)); } catch (e) {
+      _publishError = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+      try { console.error('[PCC v1 Brain] packet store failed: ' + _publishError); } catch (e2) {}
+    }
     if (pk) recordPkMap(pk, id);
     return packet;
   }
@@ -1591,7 +1608,8 @@
     if (_bandPlanted) return false;
     if (!isTilePage()) return false;
     if (!medsFrameSettled()) return false;
-    var packet = readPacket();
+    // v0.3.6: in-memory packet first, stored packet as fallback.
+    var packet = _packet || readPacket();
     if (!packet || !packet.key) return false;
     return plantTiles(packet);
   }
@@ -1652,6 +1670,8 @@
       patientMatches: patientMatches,
       clientPK: clientPK,
       packet: readPacket,
+      packetMemory: function () { return _packet; },
+      publishError: function () { return _publishError; },
       pkMap: readPkMap,
       gatherAll: function () { return gatherAll(readPacket()); },
       decideVerdicts: decideVerdicts,
