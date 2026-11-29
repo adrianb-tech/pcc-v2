@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         PCC v1 — Brain
-// @version      0.3.6
+// @version      0.3.7
 // @description  v1 Brain, slice 3: identity + gather + verdicts + tiles. Reads PCC, decides red/not-red per tile, plants the tile band once from the settled packet. Never writes to a note, the clipboard, or a form.
 // @match        https://*.pointclickcare.com/*
 // @match        https://*.pointclickcare.ca/*
@@ -40,7 +40,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '0.3.6';
+  var VERSION = '0.3.7';
   var EPOCH = 1; // packet format version; an older epoch is refused whole (later slices)
 
   // Storage keys (v1 Brain).
@@ -145,12 +145,55 @@
   var _publishError = null;
 
   function readPacket() {
-    try {
-      var raw = localStorage.getItem(PACKET_KEY);
-      if (!raw) return null;
-      var p = JSON.parse(raw);
-      return (p && typeof p === 'object') ? p : null;
-    } catch (e) { return null; }
+    // Read the freshest packet from either store (newest ts wins).
+    // localStorage is the cross-page cache; sessionStorage survives
+    // navigation in the same tab, so it carries the cache even when
+    // localStorage is full or blocked (the live Dash failure, v0.3.6).
+    var best = null;
+    ['localStorage', 'sessionStorage'].forEach(function (store) {
+      try {
+        var raw = window[store].getItem(PACKET_KEY);
+        if (!raw) return;
+        var p = JSON.parse(raw);
+        if (p && typeof p === 'object' && (!best || (p.ts || 0) > (best.ts || 0))) best = p;
+      } catch (e) {}
+    });
+    return best;
+  }
+
+  // Safe JSON for the packet: a BigInt must never kill the store.
+  // Shared references are fine (JSON.stringify duplicates them); only
+  // a true cycle throws, and the packet is plain data by construction.
+  // The store callers catch a throw and fall back to the in-memory
+  // packet, so stringify can never break the tiles.
+  function safeStringify(obj) {
+    return JSON.stringify(obj, function (k, v) {
+      if (typeof v === 'bigint') return v.toString();
+      return v;
+    });
+  }
+  // Store the packet in localStorage AND sessionStorage (best effort
+  // each). Sets _publishError only when BOTH fail. The in-memory
+  // _packet (v0.3.6) is still the tiles' first source — storage is the
+  // cross-page cache, not the plant path.
+  function storePacket(packet) {
+    var raw = null;
+    try { raw = safeStringify(packet); } catch (e) {
+      _publishError = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+      try { console.error('[PCC v1 Brain] packet stringify failed: ' + _publishError); } catch (e2) {}
+      return false;
+    }
+    var okL = false, okS = false, errL = null, errS = null;
+    try { localStorage.setItem(PACKET_KEY, raw); okL = true; } catch (e) { errL = e; }
+    try { sessionStorage.setItem(PACKET_KEY, raw); okS = true; } catch (e) { errS = e; }
+    if (!okL && !okS) {
+      var e = errL || errS;
+      _publishError = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+      try { console.error('[PCC v1 Brain] packet store failed: ' + _publishError); } catch (e2) {}
+      return false;
+    }
+    _publishError = null;
+    return true;
   }
 
   function publishPacket() {
@@ -170,7 +213,8 @@
         psychMeds: facts.note.psychMeds, dxText: facts.note.dxText,
         dxEmpty: facts.note.dxEmpty, allergies: facts.note.allergies,
         allergiesSet: facts.note.allergiesSet, rel: facts.note.rel,
-        relSet: facts.note.relSet, hasAllergiesLine: facts.note.hasAllergiesLine
+        relSet: facts.note.relSet, hasAllergiesLine: facts.note.hasAllergiesLine,
+        hpiAgeSex: facts.note.hpiAgeSex
       };
     }
     var packet = {
@@ -187,12 +231,9 @@
     };
     // v0.3.6: hold the packet in memory regardless of the storage
     // outcome — the tiles must not depend on the localStorage round-trip.
+    // v0.3.7: store in localStorage AND sessionStorage (best effort).
     _packet = packet;
-    _publishError = null;
-    try { localStorage.setItem(PACKET_KEY, JSON.stringify(packet)); } catch (e) {
-      _publishError = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
-      try { console.error('[PCC v1 Brain] packet store failed: ' + _publishError); } catch (e2) {}
-    }
+    storePacket(packet);
     if (pk) recordPkMap(pk, id);
     return packet;
   }
@@ -562,7 +603,16 @@
     }
     var anyDone = psychRows.some(isDone);
     var verdict = 'followup';
-    if (!psychRows.length || !anyDone) verdict = 'new';
+    if (!psychRows.length) {
+      // No psych rows visible. A re-entry date means the patient was
+      // readmitted (not a brand-new patient) — the psych note for this
+      // episode is what the readmission tiles are for. Without a
+      // re-entry date, NEW (no psych consult at all). The Dash has no
+      // assessments list table, so it reaches this branch whenever the
+      // packet cache has no psych rows; calling every such patient NEW
+      // turned the whole band red (the live Dash, 2026-11-29).
+      verdict = reentryDateStr ? 'readmit' : 'new';
+    } else if (!anyDone) verdict = 'new';
     else {
       var re = parseMDY(reentryDateStr);
       if (re && latest && latest.d && re.getTime() >= latest.d.getTime()) verdict = 'readmit';
@@ -816,12 +866,47 @@
   // text is parsed as one order (name + strength + sig).
   // A monthly depot / "one time only" order is NEVER silently dropped:
   // if it parses, it is a line; if it does not parse, it lands in review.
+  // Find the meds rows in the frame. The known shape is
+  // table.scrollTable > tbody (the old sortMeds shape), but the real
+  // res_medications.jsp was never captured (ORD.a.7) — so fall back to
+  // any table whose rows read like med orders (a "Give" / dose pattern).
+  // Returns an array of TR elements, or null when no meds table is
+  // present. A frame that has not rendered its table yet returns null
+  // (not loaded), never a wrong table.
+  function findMedsRows(doc) {
+    var tables = [];
+    try { tables = doc.querySelectorAll('table'); } catch (e) { return null; }
+    for (var i = 0; i < tables.length; i++) {
+      try {
+        if (tables[i].classList && tables[i].classList.contains('scrollTable')) {
+          var trs = tables[i].querySelectorAll('tbody tr');
+          if (trs.length) return Array.prototype.slice.call(trs);
+        }
+      } catch (e) {}
+    }
+    var best = null, bestRows = 0;
+    for (var j = 0; j < tables.length; j++) {
+      var tb = tables[j];
+      var n = 0;
+      try { n = tb.querySelectorAll('tr').length; } catch (e) {}
+      if (n < 1) continue;
+      var txt = '';
+      try { txt = tb.textContent || ''; } catch (e2) {}
+      var medLike = /\bgive\b/i.test(txt) || /\d+\s*mg\b/i.test(txt) || /\btablet/i.test(txt);
+      if (medLike && n > bestRows) { best = tb; bestRows = n; }
+    }
+    if (!best) return null;
+    try {
+      var all = best.querySelectorAll('tbody tr');
+      if (all.length) return Array.prototype.slice.call(all);
+      return Array.prototype.slice.call(best.querySelectorAll('tr'));
+    } catch (e) { return null; }
+  }
   function gatherMeds() {
     var doc = medsFrameDoc();
     if (!doc) return { loaded: false, psych: [], seizure: [], parkinsons: [], rest: [], pain: [], review: [], value: null };
-    var tbody = null;
-    try { tbody = doc.querySelector('table.scrollTable > tbody'); } catch (e) {}
-    if (!tbody) return { loaded: false, psych: [], seizure: [], parkinsons: [], rest: [], pain: [], review: [], value: null };
+    var rows = findMedsRows(doc);
+    if (!rows || !rows.length) return { loaded: false, psych: [], seizure: [], parkinsons: [], rest: [], pain: [], review: [], value: null };
     var groups = [];
     var cur = null;
     function filled(tr) {
@@ -830,7 +915,7 @@
       for (var i = 0; i < tds.length; i++) if (cleanText(tds[i].textContent)) n++;
       return n;
     }
-    Array.prototype.forEach.call(tbody.children, function (r) {
+    rows.forEach(function (r) {
       if (r.tagName !== 'TR') return;
       if (filled(r) >= 2) { cur = { rows: [r] }; groups.push(cur); }
       else if (cur) cur.rows.push(r);
@@ -1119,11 +1204,17 @@
         else rel.push({ name: pp, rel: '' });
       });
     }
+    // HPI age/sex: the word after HPI on its line ("HPI 70M ..."). The
+    // "xx" placeholder has no digits, so it never matches. Null when
+    // the note carries no HPI age/sex (blank note / no HPI yet).
+    var hpiAgeSex = null;
+    var hm = t.match(/^[ \t]*HPI[^\n]*?(\d{1,3})\s*([MF])\b/im);
+    if (hm) hpiAgeSex = hm[1] + hm[2];
     return {
       text: t, bims: bims, bimsNA: na, psychMeds: psychMeds,
       dxText: dxText, dxEmpty: dxEmpty, allergies: allergies,
       allergiesSet: allergySet(allergies), rel: rel, relSet: relSet(rel),
-      hasAllergiesLine: hasAllergiesLine
+      hasAllergiesLine: hasAllergiesLine, hpiAgeSex: hpiAgeSex
     };
   }
 
@@ -1214,7 +1305,7 @@
       classification: classification,
       meds: medsFact,
       dx: { value: dx.lines.join(', '), lines: dx.lines, time: Date.now(), key: id, strength: 'native', source: dx.source },
-      dxCached: dx.source === 'notes' ? { value: dx.lines.join(', '), lines: dx.lines, time: Date.now(), key: id, strength: 'native', source: 'notes-cache' } : (cached ? cached.dxCached : null),
+      dxCached: dx.source === 'notes' ? { value: dx.lines.join(', '), lines: dx.lines.slice(), time: Date.now(), key: id, strength: 'native', source: 'notes-cache' } : (cached ? cached.dxCached : null),
       psychDx: psychDx,
       rel: relFact,
       weight: weight,
@@ -1292,12 +1383,17 @@
       'value=' + medsVal.replace(/\n/g, ' / ') + '; chart=' + JSON.stringify(chartMeds) + ' note=' + JSON.stringify(noteMeds) + (medsVal === '- none' ? ' — "- none" is never red' : medsDiffer ? ' — sets differ' : ' — sets match'));
     // --- Diagnoses tile (spec §2.6) ---
     // Red ONLY if NOTHING is written in his note at all. Appears only on
-    // admission + readmissions (never on follow-up).
+    // admission + readmissions (never on follow-up). A bare "—" (no
+    // cached diagnoses yet) is NOT proof the note is empty — so on a
+    // readmission the tile only goes red when there ARE diagnoses to
+    // show and the note is empty. On admission it is red either way
+    // (the note is blank by definition).
     var dxVisible = isNew || isReadmit;
     var dxEmpty = !f.note || f.note.dxEmpty !== false;
-    var dxRed = dxVisible && dxEmpty;
+    var dxHasValue = !!(f.dx && f.dx.lines && f.dx.lines.length);
+    var dxRed = dxVisible && dxEmpty && (isNew || dxHasValue);
     set('diagnoses', dxVisible ? (dxRed ? 'red' : 'ok') : 'hidden', dxVisible,
-      dxVisible ? (dxEmpty ? 'nothing written in the note' : 'something written in the note') : 'follow-up — tile does not appear');
+      dxVisible ? (dxRed ? 'nothing written in the note' : (dxEmpty ? 'note empty, but no diagnoses cached to show' : 'something written in the note')) : 'follow-up — tile does not appear');
     // --- Psych diagnoses on the Dash (spec §4.1) ---
     // Only for new patients + readmissions, never follow-up. Only red on
     // admission (on readmission they show but are not red).
@@ -1305,6 +1401,37 @@
     var psychDxRed = isNew;
     set('psychDx', psychDxVisible ? (psychDxRed ? 'red' : 'ok') : 'hidden', psychDxVisible,
       psychDxVisible ? (isNew ? 'admission — red' : 'readmission — shows, not red') : 'follow-up — never shown');
+    // --- Age/sex (spec §2.1): the HPI compare, wired (v0.3.7) ---
+    // Red ONLY when the note's HPI age/sex genuinely differs from the
+    // chart header (the WHOLE word, sex letter included). Admission:
+    // show + red (it needs to go into the note). Readmission: show,
+    // red only on a genuine difference. Follow-up: show only when red.
+    // No HPI age/sex in the note means nothing to compare — never red.
+    var chartAgeSex = (f.ageSex && f.ageSex.value) || '';
+    var noteAgeSex = (f.note && f.note.hpiAgeSex) || null;
+    var ageSexRed = false, ageSexVisible = false, ageSexWhy = '';
+    if (isNew) {
+      ageSexVisible = true; ageSexRed = true;
+      ageSexWhy = 'admission — needs to go into the note';
+    } else if (isReadmit) {
+      ageSexVisible = true;
+      if (noteAgeSex && chartAgeSex && noteAgeSex !== chartAgeSex) {
+        ageSexRed = true;
+        ageSexWhy = 'note HPI ' + noteAgeSex + ' differs from chart ' + chartAgeSex;
+      } else {
+        ageSexRed = false;
+        ageSexWhy = noteAgeSex ? 'note HPI matches chart' : 'no HPI age/sex in the note to compare';
+      }
+    } else {
+      if (noteAgeSex && chartAgeSex && noteAgeSex !== chartAgeSex) {
+        ageSexVisible = true; ageSexRed = true;
+        ageSexWhy = 'note HPI ' + noteAgeSex + ' differs from chart ' + chartAgeSex;
+      } else {
+        ageSexVisible = false; ageSexRed = false;
+        ageSexWhy = 'follow-up, no difference';
+      }
+    }
+    set('ageSex', ageSexVisible ? (ageSexRed ? 'red' : 'ok') : 'hidden', ageSexVisible, ageSexWhy);
     // --- Allergies (spec §1.3) ---
     // Red only if note and chart disagree (set compare, PCN normalized).
     // NEVER red at Bedford or Crown Heights. Visibility: admission always;
@@ -1343,9 +1470,7 @@
   // the Progress Notes page. Display-only: no clicks (the Hand, slice
   // 4), no keys (slice 4), no clipboard, no form writes, no note writes.
   // The tiles render slice 2's verdicts + visibility — they never
-  // recompute a verdict, except age/sex (slice 2 publishes no ageSex
-  // verdict; the tiles module derives it from the note type — see
-  // tileState, flagged there).
+  // recompute a verdict.
   // Smooth Arrival: the band plants ONCE, at final size, in its final
   // position (immediately above the tab bar). It never re-plants, never
   // grows, never flickers. The band is a snapshot of the settled packet
@@ -1429,25 +1554,11 @@
   ];
 
   // ---- tile state: visibility + red/ok, straight from the packet ----
-  // Slice 2 decides every tile except age/sex (it publishes no ageSex
-  // verdict — the HPI-word compare was never wired into decideVerdicts).
-  // For age/sex the tiles module derives visibility from the note type
-  // (spec §4.1): admission -> show + red; readmission -> show, not red;
-  // follow-up -> hidden. A wrong age on readmission/follow-up cannot go
-  // red until slice 2 computes the HPI verdict — flagged, not decided.
-  // Re-entry: slice 2 sets it visible always (informational). Spec §4.1's
-  // follow-up list omits re-entry (it never needs updating), so the packet
-  // and the spec disagree on follow-up — the packet wins here (use what
-  // slice 2 decided); flagged, not decided.
+  // Slice 2 decides every tile, including age/sex (the HPI-word compare,
+  // wired in v0.3.7). The tiles module never recomputes a verdict.
   function tileState(key, packet) {
     var v = packet.verdicts || {};
     var vis = packet.visibility || {};
-    if (key === 'ageSex') {
-      var nt = (packet.classification && packet.classification.verdict) || 'followup';
-      if (nt === 'new') return { visible: true, red: true };
-      if (nt === 'readmit') return { visible: true, red: false };
-      return { visible: false, red: false };
-    }
     if (v[key] === 'hidden' || vis[key] === false) return { visible: false, red: false };
     return { visible: true, red: v[key] === 'red' };
   }
@@ -1544,6 +1655,33 @@
   // means settled at once. The wait is the frame's load event (once, in
   // watchFrames) — never a timer, never a poll.
   var _bandPlanted = false;
+  var _medsFrameLoaded = false; // the meds frame's load event has fired
+  // If the band planted with a "not loaded" psych tile and the meds
+  // arrive later (frame load), resolve the tile in place to the real
+  // meds. Only the value text changes; the tile keeps its place in the
+  // band. This is the escape hatch for a band that planted before the
+  // frame delivered — it must not stay "not loaded".
+  function refreshMedsTile() {
+    if (!_bandPlanted) return false;
+    var packet = _packet || readPacket();
+    if (!packet || !packet.key) return false;
+    if (!packet.meds || !packet.meds.loaded) return false;
+    var tile = null;
+    try { tile = document.querySelector('#tmV1Band [data-tile="psychMeds"] .tm-v1-value'); } catch (e) {}
+    if (!tile) return false;
+    if (tile.textContent.trim() !== 'not loaded') return false;
+    tile.textContent = packet.meds.value || '- none';
+    try { tile.classList.remove('tm-v1-muted'); } catch (e) {}
+    var red = !!(packet.verdicts && packet.verdicts.psychMeds === 'red');
+    var card = tile.parentNode;
+    if (card) {
+      try {
+        if (red) card.classList.add('tm-v1-red');
+        else card.classList.remove('tm-v1-red');
+      } catch (e) {}
+    }
+    return true;
+  }
   function medsFrameSettled() {
     var f = null;
     try { f = document.getElementById('iFramePanel_Medications'); } catch (e) {}
@@ -1611,6 +1749,21 @@
     // v0.3.6: in-memory packet first, stored packet as fallback.
     var packet = _packet || readPacket();
     if (!packet || !packet.key) return false;
+    // Do not plant with a "not loaded" psych tile while the meds frame
+    // is still coming. The frame's load event re-publishes and re-plants.
+    // Once the frame has loaded (load event fired, or already complete),
+    // plant even if the meds are not parseable — the panel genuinely has
+    // no readable meds. The refresh above is the safety net if the data
+    // arrives after the band planted.
+    var f = null, frameComplete = false;
+    try {
+      f = document.getElementById('iFramePanel_Medications');
+      if (f) {
+        var fd = f.contentDocument || (f.contentWindow && f.contentWindow.document);
+        frameComplete = !!(fd && fd.readyState === 'complete');
+      }
+    } catch (e) {}
+    if (f && packet.meds && !packet.meds.loaded && !_medsFrameLoaded && !frameComplete) return false;
     return plantTiles(packet);
   }
 
@@ -1636,9 +1789,13 @@
       if (loaded) return;
       try {
         f.addEventListener('load', function () {
+          if (fid === 'iFramePanel_Medications') _medsFrameLoaded = true;
           publishPacket();
           // Slice 3: the meds frame settling is the plant trigger.
-          if (fid === 'iFramePanel_Medications') settleAndPlant();
+          if (fid === 'iFramePanel_Medications') {
+            refreshMedsTile();
+            settleAndPlant();
+          }
         }, { once: true });
       } catch (e) {}
     });
@@ -1654,6 +1811,7 @@
     var old = readPacket();
     if (old && old.key && old.key !== id) {
       try { localStorage.removeItem(PACKET_KEY); } catch (e) {}
+      try { sessionStorage.removeItem(PACKET_KEY); } catch (e) {}
     }
     if (id) publishPacket();
     settleAndPlant();
